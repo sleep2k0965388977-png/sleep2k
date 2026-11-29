@@ -4966,6 +4966,19 @@ def fetch_douyin_channel_videos(sec_uid, limit=50):
         logger.warning(f"Error fetching douyin channel videos: {e}")
         return None
 
+def _get_safe_ytdlp_impersonate_target():
+    """Return yt-dlp Chrome ImpersonateTarget only when curl_cffi / impersonate runtime is actually available."""
+    try:
+        from yt_dlp import YoutubeDL
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        with YoutubeDL({'quiet': True}) as ydl:
+            avail = ydl._get_available_impersonate_targets() if hasattr(ydl, '_get_available_impersonate_targets') else []
+            if avail:
+                return ImpersonateTarget.from_str('chrome')
+    except Exception:
+        pass
+    return None
+
 @app.route("/api/scan_channel", methods=["POST"])
 def scan_channel():
     """
@@ -5061,14 +5074,11 @@ def scan_channel():
                 
             try:
                 from yt_dlp import YoutubeDL
-                try:
-                    from yt_dlp.networking.impersonate import ImpersonateTarget
-                    target = ImpersonateTarget.from_str('chrome')
-                except Exception:
-                    target = None
             except ImportError:
                 logger.error("yt-dlp is not installed")
                 continue
+
+            target = _get_safe_ytdlp_impersonate_target()
                 
             ydl_opts = {
                 'extract_flat': 'in_playlist',
@@ -5255,13 +5265,10 @@ def download_video_stream():
     
     try:
         from yt_dlp import YoutubeDL
-        try:
-            from yt_dlp.networking.impersonate import ImpersonateTarget
-            target = ImpersonateTarget.from_str('chrome')
-        except Exception:
-            target = None
     except ImportError:
         return jsonify({"error": "yt-dlp chưa được cài đặt trên máy chủ"}), 500
+
+    target = _get_safe_ytdlp_impersonate_target()
 
     ydl_opts = {
         'quiet': True,
