@@ -2158,7 +2158,80 @@ def get_youtube_audio_stream_url(clean_url):
 
     return None, None, None
 
+def is_tiktok_or_douyin_url(url):
+    u = str(url or "").lower()
+    return any(d in u for d in ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com", "douyin.com", "iesdouyin.com"))
+
+def extract_tiktok_info_fast(url):
+    """Extract metadata for a TikTok/Douyin video URL using yt-dlp with Chrome impersonation."""
+    from yt_dlp import YoutubeDL
+    target = _get_safe_ytdlp_impersonate_target()
+    ydl_opts = {
+        'skip_download': True,
+        'quiet': True,
+        'no_warnings': True,
+    }
+    if target:
+        ydl_opts['impersonate'] = target
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url.strip(), download=False)
+        if not info:
+            raise Exception("Không thể đọc thông tin video TikTok/Douyin.")
+        vid_id = info.get("id") or "tiktok"
+        title = info.get("title") or info.get("description") or f"Video TikTok {vid_id}"
+        channel = info.get("uploader") or info.get("creator") or info.get("channel") or "TikTok"
+        thumbs = info.get("thumbnails") or []
+        thumb = info.get("thumbnail") or (thumbs[0].get("url") if thumbs else "")
+        duration = int(info.get("duration") or 0)
+        return {
+            'id': vid_id,
+            'title': title[:160],
+            'thumbnail': thumb,
+            'duration': duration,
+            'duration_str': format_hms(duration) if duration > 0 else "N/A",
+            'channel': channel,
+            'has_subtitles': False,
+            'languages': [],
+            'platform': 'tiktok'
+        }
+
+def download_tiktok_media_to_dir(url, temp_dir, job_id):
+    """Download TikTok/Douyin video/audio to temp_dir for reliable local ffmpeg slicing and STT."""
+    from yt_dlp import YoutubeDL
+    target = _get_safe_ytdlp_impersonate_target()
+    out_tmpl = str(Path(temp_dir) / f"tt_{job_id}.%(ext)s")
+    ydl_opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'outtmpl': out_tmpl,
+        'format': 'bestaudio/best',
+    }
+    if target:
+        ydl_opts['impersonate'] = target
+
+    info = None
+    with YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url.strip(), download=True)
+
+    downloaded_files = [p for p in Path(temp_dir).glob(f"tt_{job_id}.*") if p.is_file() and p.stat().st_size > 1000]
+    if not downloaded_files:
+        raise Exception("Không thể tải luồng âm thanh từ video TikTok/Douyin này.")
+
+    media_path = downloaded_files[0]
+    duration = float((info or {}).get("duration") or 0.0)
+    if duration <= 0:
+        try:
+            probe_cmd = ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(media_path)]
+            out = subprocess.check_output(probe_cmd, stderr=subprocess.DEVNULL, timeout=10).decode().strip()
+            if out:
+                duration = float(out)
+        except Exception:
+            pass
+    return str(media_path), info, duration
+
 def extract_youtube_info_fast(url):
+    if is_tiktok_or_douyin_url(url):
+        return extract_tiktok_info_fast(url)
     clean_url = clean_youtube_url(url)
     m = re.search(r'(?:v=|\/|shorts\/|youtu\.be\/)([A-Za-z0-9_-]{11})', clean_url)
     video_id = m.group(1) if m else "video"
@@ -2227,26 +2300,41 @@ def extract_youtube_info_fast(url):
 def process_youtube_transcribe_job(job_id, url, language="vi-VN", prefer_captions=True):
     temp_dir = Path(tempfile.mkdtemp(prefix=f"yt_stt_{job_id}_"))
     try:
-        clean_url = clean_youtube_url(url)
+        is_tt = is_tiktok_or_douyin_url(url)
+        clean_url = url.strip() if is_tt else clean_youtube_url(url)
+        platform_label = "TikTok / Douyin" if is_tt else "YouTube"
         JOBS[job_id]["progress"] = 5
-        JOBS[job_id]["message"] = "Đang phân tích video và kiểm tra phụ đề YouTube..."
-        save_atomic_checkpoint(job_id, {"job_id": job_id, "status": "processing", "progress": 5, "message": "Đang phân tích video YouTube..."})
+        JOBS[job_id]["message"] = f"Đang phân tích video {platform_label}..."
+        save_atomic_checkpoint(job_id, {"job_id": job_id, "status": "processing", "progress": 5, "message": f"Đang phân tích video {platform_label}..."})
 
         lang_short = language.split('-')[0].lower() if '-' in language else language.lower()
 
-        # 1. Trích xuất thông tin video nhanh & chính xác thời lượng
-        yt_meta = extract_youtube_info_fast(clean_url)
-        total_duration = float(yt_meta.get("duration") or 0.0)
-        total_time_str = yt_meta.get("duration_str") or (format_hms(total_duration) if total_duration > 0 else "N/A")
+        if is_tt:
+            yt_meta = extract_tiktok_info_fast(clean_url)
+            total_duration = float(yt_meta.get("duration") or 0.0)
+            total_time_str = yt_meta.get("duration_str") or (format_hms(total_duration) if total_duration > 0 else "N/A")
+            JOBS[job_id]["progress"] = 8
+            JOBS[job_id]["message"] = f"Video TikTok: [{total_time_str}]. Đang tải luồng âm thanh gốc..."
+            stream_url, info, probed_dur = download_tiktok_media_to_dir(clean_url, temp_dir, job_id)
+            if probed_dur > 0:
+                total_duration = probed_dur
+                total_time_str = format_hms(total_duration)
+            is_local_media = True
+        else:
+            # 1. Trích xuất thông tin video nhanh & chính xác thời lượng
+            yt_meta = extract_youtube_info_fast(clean_url)
+            total_duration = float(yt_meta.get("duration") or 0.0)
+            total_time_str = yt_meta.get("duration_str") or (format_hms(total_duration) if total_duration > 0 else "N/A")
 
-        # 2. Lấy link luồng âm thanh YouTube (chống chặn bot bằng Smart TV Engine)
-        JOBS[job_id]["progress"] = 8
-        JOBS[job_id]["message"] = f"Video: [{total_time_str}]. Đang kết nối luồng phát âm thanh (Smart TV Engine)..."
-        stream_url, info, used_client = get_youtube_audio_stream_url(clean_url)
+            # 2. Lấy link luồng âm thanh YouTube (chống chặn bot bằng Smart TV Engine)
+            JOBS[job_id]["progress"] = 8
+            JOBS[job_id]["message"] = f"Video: [{total_time_str}]. Đang kết nối luồng phát âm thanh (Smart TV Engine)..."
+            stream_url, info, used_client = get_youtube_audio_stream_url(clean_url)
+            is_local_media = False
 
-        if not total_duration and info:
-            total_duration = float(info.get("duration") or 0.0)
-            total_time_str = format_hms(total_duration) if total_duration > 0 else "N/A"
+            if not total_duration and info:
+                total_duration = float(info.get("duration") or 0.0)
+                total_time_str = format_hms(total_duration) if total_duration > 0 else "N/A"
 
         # 3. Kiểm tra nếu có phụ đề YouTube sẵn
         extracted_captions = False
@@ -2396,15 +2484,25 @@ def process_youtube_transcribe_job(job_id, url, language="vi-VN", prefer_caption
                 slice_ok = False
 
                 for attempt in range(2):
-                    cmd = [
-                        FFMPEG_BIN, "-y",
-                        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                        "-ss", str(st_sec),
-                        "-i", stream_url,
-                        "-t", str(dur_sec),
-                        "-vn", "-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1",
-                        str(temp_slice)
-                    ]
+                    if is_local_media:
+                        cmd = [
+                            FFMPEG_BIN, "-y",
+                            "-ss", str(st_sec),
+                            "-i", stream_url,
+                            "-t", str(dur_sec),
+                            "-vn", "-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1",
+                            str(temp_slice)
+                        ]
+                    else:
+                        cmd = [
+                            FFMPEG_BIN, "-y",
+                            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                            "-ss", str(st_sec),
+                            "-i", stream_url,
+                            "-t", str(dur_sec),
+                            "-vn", "-c:a", "pcm_s16le", "-ar", "16000", "-ac", "1",
+                            str(temp_slice)
+                        ]
                     try:
                         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
                         if temp_slice.exists() and temp_slice.stat().st_size > 1000:
@@ -2413,13 +2511,14 @@ def process_youtube_transcribe_job(job_id, url, language="vi-VN", prefer_caption
                     except Exception:
                         pass
 
-                    # Làm mới luồng nếu đường truyền bị gián đoạn
-                    try:
-                        refreshed_url, _, _ = get_youtube_audio_stream_url(clean_url)
-                        if refreshed_url:
-                            stream_url = refreshed_url
-                    except Exception:
-                        pass
+                    # Làm mới luồng nếu đường truyền bị gián đoạn (chỉ áp dụng cho stream URL từ xa)
+                    if not is_local_media:
+                        try:
+                            refreshed_url, _, _ = get_youtube_audio_stream_url(clean_url)
+                            if refreshed_url:
+                                stream_url = refreshed_url
+                        except Exception:
+                            pass
 
                 transcript = ""
                 if slice_ok and temp_slice.exists():
